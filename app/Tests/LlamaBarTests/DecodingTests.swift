@@ -16,6 +16,20 @@ final class DecodingTests: XCTestCase {
         XCTAssertNil(PullProgress(status: "pulling", completed: 0, total: 0).fraction)
     }
 
+    func testTreatsEmptyModelDetailsAsMissing() throws {
+        let json = """
+        {"parent_model": "", "format": "safetensors", "family": "", "families": null,
+         "parameter_size": "", "quantization_level": "nvfp4", "runner": "mlx"}
+        """
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let details = try decoder.decode(InstalledModel.Details.self, from: Data(json.utf8))
+        XCTAssertNil(details.family)
+        XCTAssertNil(details.parameterSize)
+        XCTAssertEqual(details.quantizationLevel, "nvfp4")
+        XCTAssertTrue(details.isIncomplete)
+    }
+
     func testDecodesUsageStats() throws {
         let json = """
         {"sessions": 2, "prompts": 3, "steps": 57,

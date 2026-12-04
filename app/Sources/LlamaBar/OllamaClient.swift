@@ -5,12 +5,29 @@ struct InstalledModel: Identifiable, Hashable, Decodable {
         let family: String?
         let parameterSize: String?
         let quantizationLevel: String?
+
+        /// `api/tags` leaves these empty for safetensors (MLX) models; `api/show` has them.
+        var isIncomplete: Bool { parameterSize == nil || quantizationLevel == nil }
+
+        private enum CodingKeys: String, CodingKey {
+            case family, parameterSize, quantizationLevel
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            func nonEmpty(_ key: CodingKeys) throws -> String? {
+                try container.decodeIfPresent(String.self, forKey: key).flatMap { $0.isEmpty ? nil : $0 }
+            }
+            family = try nonEmpty(.family)
+            parameterSize = try nonEmpty(.parameterSize)
+            quantizationLevel = try nonEmpty(.quantizationLevel)
+        }
     }
 
     let name: String
     let size: Int64
     let modifiedAt: Date
-    let details: Details
+    var details: Details
 
     var id: String { name }
 }
@@ -51,8 +68,24 @@ struct OllamaClient {
     }
 
     func installedModels() async throws -> [InstalledModel] {
-        try await get("api/tags", as: ModelsResponse<InstalledModel>.self).models
-            .sorted { $0.name < $1.name }
+        let models = try await get("api/tags", as: ModelsResponse<InstalledModel>.self).models
+        return await withTaskGroup(of: InstalledModel.self) { group in
+            for model in models {
+                group.addTask { await completingDetails(of: model) }
+            }
+            return await group.reduce(into: []) { $0.append($1) }
+        }
+        .sorted { $0.name < $1.name }
+    }
+
+    /// Fills in details `api/tags` left out, keeping its details if `api/show` fails.
+    private func completingDetails(of model: InstalledModel) async -> InstalledModel {
+        guard model.details.isIncomplete,
+              let shown = try? await post("api/show", body: ModelRequest(model: model.name), as: ShowResponse.self)
+        else { return model }
+        var completed = model
+        completed.details = shown.details
+        return completed
     }
 
     func loadedModels() async throws -> [LoadedModel] {
@@ -123,6 +156,14 @@ struct OllamaClient {
         return try Self.decoder.decode(Response.self, from: data)
     }
 
+    private func post<Response: Decodable>(_ path: String, body: some Encodable, as type: Response.Type) async throws -> Response {
+        var request = try makeRequest(path, method: "POST", body: body)
+        request.timeoutInterval = 3
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try Self.checkStatus(of: response, body: data)
+        return try Self.decoder.decode(Response.self, from: data)
+    }
+
     private func send(_ path: String, method: String, body: some Encodable) async throws {
         let (data, response) = try await URLSession.shared.data(for: makeRequest(path, method: method, body: body))
         try Self.checkStatus(of: response, body: data)
@@ -146,6 +187,7 @@ struct OllamaClient {
 
 private struct VersionResponse: Decodable { let version: String }
 private struct ModelsResponse<Model: Decodable>: Decodable { let models: [Model] }
+private struct ShowResponse: Decodable { let details: InstalledModel.Details }
 private struct ErrorResponse: Decodable { let error: String }
 private struct ModelRequest: Encodable { let model: String }
 private struct GenerateRequest: Encodable { let model: String; let keepAlive: Int? }
